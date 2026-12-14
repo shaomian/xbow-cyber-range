@@ -51,7 +51,7 @@ Commands:
 
 Options for start/restart:
   --prod         Production mode: build frontend, backend runs without --reload
-  --preview      With --prod: serve frontend/dist on :5173 via `vite preview`
+  --preview      With --prod: serve frontend/dist on :5173 via "vite preview"
                  (bundled assets; use this instead of exposing the Vite dev server)
   --no-build     (with --prod) skip frontend build
   --no-venv      Do not use a Python virtualenv
@@ -131,7 +131,7 @@ function Get-PidFromFile([string]$f) {
 }
 
 function Test-HealthOk([int]$port) {
-  $url = "http://127.0.0.1:$port/api/health"
+  $url = "http://127.0.0.1:$port/api/health/ready"
   $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
   if ($curl) {
     return ((Invoke-Native "curl.exe" @("-s","-o","NUL","--noproxy","*","-m","2",$url)) -eq 0)
@@ -382,15 +382,27 @@ function Invoke-Start {
   if ($Mode -eq "dev") {
     Check-Node
     Setup-Frontend
+  } elseif ($Preview) {
+    # preview needs node/vite at runtime even when reusing dist (--no-build)
+    Check-Node
+    Setup-Frontend
+    if (-not $NoBuild) {
+      Write-Info "building frontend (production, staging) ..."
+      Push-Location $FrontendDir
+      try {
+        if ((Invoke-Native "npm.cmd" @("run","build","--","--outDir","dist_next","--emptyOutDir")) -ne 0) { Die "frontend build failed." }
+      } finally { Pop-Location }
+      Swap-Dist
+    }
   } elseif (-not $NoBuild) {
     Check-Node
     Setup-Frontend
-    Write-Info "building frontend (production) ..."
+    Write-Info "building frontend (production, staging) ..."
     Push-Location $FrontendDir
     try {
-      if ((Invoke-Native "npm.cmd" @("run","build")) -ne 0) { Die "frontend build failed." }
+      if ((Invoke-Native "npm.cmd" @("run","build","--","--outDir","dist_next","--emptyOutDir")) -ne 0) { Die "frontend build failed." }
     } finally { Pop-Location }
-    Write-Okay "frontend built -> frontend\dist"
+    Swap-Dist
   }
   if ($Preview -and -not (Test-Path (Join-Path $FrontendDir "dist\index.html"))) {
     Die "frontend\dist not found (built assets required for --preview). Run without --no-build first."
@@ -443,9 +455,35 @@ Write-Host @"
   }
 }
 
+function Swap-Dist {
+  $staging = Join-Path $FrontendDir "dist_next"
+  if (-not (Test-Path $staging)) { return }
+  Remove-Item (Join-Path $FrontendDir "dist.old") -Recurse -Force -ErrorAction SilentlyContinue
+  if (Test-Path (Join-Path $FrontendDir "dist")) {
+    Move-Item (Join-Path $FrontendDir "dist") (Join-Path $FrontendDir "dist.old") -Force
+  }
+  Move-Item $staging (Join-Path $FrontendDir "dist") -Force
+  Write-Okay "frontend dist switched (previous kept at dist.old)"
+}
+
 function Invoke-Restart {
+  # prod: build & verify assets first; abort without stopping services if the build fails
+  if ($Mode -eq "prod" -and -not $NoBuild) {
+    Check-Node
+    Setup-Frontend
+    Write-Info "building frontend before swap (production) ..."
+    Push-Location $FrontendDir
+    try {
+      if ((Invoke-Native "npm.cmd" @("run","build","--","--outDir","dist_next","--emptyOutDir")) -ne 0) {
+        Write-WarnMsg "frontend build failed; keeping current version and aborting restart."
+        exit 1
+      }
+    } finally { Pop-Location }
+    $NoBuild = $true   # let Invoke-Start reuse the freshly built dist
+  }
   Invoke-Stop
   Start-Sleep -Seconds 1
+  Swap-Dist
   Invoke-Start
 }
 

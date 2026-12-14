@@ -70,6 +70,15 @@ class Settings(BaseSettings):
     terminal_cols: int = 120
     terminal_rows: int = 32
 
+    # ---- Docker 调用超时（秒，分层防卡死）----
+    # fast：只读状态/列表/ports/stats；middle：stop/restart/remove 等生命周期写；
+    # long：镜像拉取/创建/commit/logs/exec/stream 等可能较慢的操作。
+    # docker-py 缺省 timeout 为 60s，daemon 冷/卡时单个状态查询会阻塞 60s，
+    # 这是历史上"转圈一分钟"的高危路径之一。分层后查询失败会快速失败并回退缓存状态。
+    docker_timeout_fast: int = 10
+    docker_timeout_mid: int = 30
+    docker_timeout_long: int = 300
+
     # ---- 靶场目录（XBEN benchmarks 根目录，留空则自动探测）----
     benchmarks_root: str = ""
 

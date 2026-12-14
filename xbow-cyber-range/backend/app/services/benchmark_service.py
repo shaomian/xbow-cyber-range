@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -25,6 +27,13 @@ from .. import models
 from ..config import settings
 from ..deps import RuntimeSettings
 from .docker_service import DockerError, docker_service
+
+logger = logging.getLogger("xbow_cyber_range.benchmark")
+
+
+def _now_utc_naive() -> datetime:
+    """UTC naive now（与 DB 存储约定一致）。"""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 # ---------- 通用 ----------
@@ -343,25 +352,32 @@ def _collect_container_ports(services: List[dict]) -> List[int]:
 # ---------- compose 实例状态 ----------
 
 def _compose_containers(project_name: str) -> List[dict]:
-    """列出某 compose project 的所有容器（用 docker SDK 按 label 过滤）。"""
+    """列出某 compose project 的所有容器（用 docker SDK 按 label 过滤）。
+
+    查询失败抛 DockerError；"确实没有容器"才返回空列表——
+    两者语义不同：曾把临时故障解释为 removed，导致活栈脱离同步与回收。
+    """
+    label_filter = {"label": [f"com.docker.compose.project={project_name}"]}
     try:
-        label_filter = {"label": [f"com.docker.compose.project={project_name}"]}
-        cs = docker_service.client.containers.list(all=True, filters=label_filter)
-        return [
-            {
-                "id": (c.id or "")[:12],
-                "name": c.name,
-                "service": (c.labels or {}).get("com.docker.compose.service", ""),
-                "status": c.status,
-            }
-            for c in cs
-        ]
-    except Exception:  # noqa: BLE001
-        return []
+        cs = docker_service.fast.containers.list(all=True, filters=label_filter)
+    except Exception as e:  # noqa: BLE001
+        raise DockerError(f"查询 compose 容器失败({project_name}): {e}") from e
+    return [
+        {
+            "id": (c.id or "")[:12],
+            "name": c.name,
+            "service": (c.labels or {}).get("com.docker.compose.service", ""),
+            "status": c.status,
+        }
+        for c in cs
+    ]
 
 
 def compose_status(project_name: str) -> str:
-    """根据 project 下容器状态汇总：全 running=running；全 exited/exited=stopped；混合=partial。"""
+    """根据 project 下容器状态汇总：全 running=running；全 exited/exited=stopped；混合=partial。
+
+    查询失败抛 DockerError（不要吞掉后把空结果解释为 removed）。
+    """
     cs = _compose_containers(project_name)
     if not cs:
         return "removed"
@@ -426,15 +442,16 @@ def compose_stop(project_name: str, work_dir: str, benchmark_dir: str) -> None:
 
 
 def _force_stop_project(project_name: str) -> None:
+    label_filter = {"label": [f"com.docker.compose.project={project_name}"]}
     try:
-        label_filter = {"label": [f"com.docker.compose.project={project_name}"]}
-        for c in docker_service.client.containers.list(all=True, filters=label_filter):
-            try:
-                c.stop(timeout=10)
-            except Exception:  # noqa: BLE001
-                pass
+        cs = docker_service.mid.containers.list(all=True, filters=label_filter)
     except Exception:  # noqa: BLE001
-        pass
+        return
+    for c in cs:
+        try:
+            c.stop(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _force_remove_project(project_name: str) -> None:
@@ -560,21 +577,96 @@ def launch_benchmark(
     return inst, ""
 
 
-def _mark_build_failed(instance_id: int, message: str) -> None:
-    """短会话：把实例标记为 exited + 错误信息。"""
+def _mark_build_failed(instance_id: int, message: str) -> bool:
+    """条件终态：仅当记录仍处于 creating 时写失败结果，避免覆盖并发的 stop/remove。
+
+    写入 exited + stopped_at + build_failed + last_error（不调用 _set_stopped_now，
+    它会把状态覆盖成 stopped，曾与函数语义不符）。返回是否实际写入。
+    """
+    from ..database import SessionLocal
+    db = SessionLocal()
+    try:
+        try:
+            updated = (
+                db.query(models.Instance)
+                .filter(models.Instance.id == instance_id, models.Instance.status == "creating")
+                .update(
+                    {
+                        "status": "exited",
+                        "stopped_at": _now_utc_naive(),
+                        "build_failed": True,
+                        "last_error": message,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            db.commit()
+            return updated == 1
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            logger.warning("标记构建失败失败(实例 #%s): %s", instance_id, e)
+            return False
+    finally:
+        db.close()
+
+
+def _build_is_creating(instance_id: int) -> bool:
+    """阶段检查：记录存在且仍为 creating。并发 stop/remove 后应放弃构建。"""
+    from ..database import SessionLocal
+    db = SessionLocal()
+    try:
+        inst = db.query(models.Instance).filter(models.Instance.id == instance_id).first()
+        return bool(inst) and inst.status == "creating"
+    finally:
+        db.close()
+
+
+def _build_finalize_running(instance_id: int, container_id: Optional[str]) -> Tuple[bool, bool]:
+    """构建成功收尾：条件更新，仅当记录仍为 creating 时写 running。
+
+    返回 (written, needs_cleanup)。记录已被并发 stop/remove/purge，或 DB 突
+    出现异常时，needs_cleanup=True——compose 栈可能已启动但平台已不再管理
+    它，必须清理，防止"删除后复活"与网络/容器泄漏。
+    """
     from ..database import SessionLocal
     from . import instance_service
     db = SessionLocal()
     try:
         inst = db.query(models.Instance).filter(models.Instance.id == instance_id).first()
-        if not inst:
-            return
-        inst.status = "exited"
-        inst.last_error = message
-        instance_service._set_stopped_now(inst)
-        db.commit()
-    except Exception:  # noqa: BLE001
-        pass
+        if inst is None:
+            return False, True
+        if inst.status != "creating":
+            return False, True
+        # 构建耗时不吃掉存活时长：running 时按原定超时重新起算
+        #（原定超时 = 提交时的 expires_at - started_at，受 max_instance_timeout 约束）
+        planned: Optional[float] = None
+        started = instance_service._to_naive_utc(inst.started_at)
+        expires = instance_service._to_naive_utc(inst.expires_at)
+        if started is not None and expires is not None:
+            planned = min((expires - started).total_seconds(), RuntimeSettings(db).max_instance_timeout)
+            if planned < 60:
+                planned = 60
+        vals: dict = {
+            "container_id": container_id or "",
+            "status": "running",
+            "last_error": "",
+        }
+        if planned:
+            vals["expires_at"] = instance_service._to_naive_utc(
+                instance_service._now() + timedelta(seconds=planned)
+            )
+        try:
+            updated = (
+                db.query(models.Instance)
+                .filter(models.Instance.id == instance_id, models.Instance.status == "creating")
+                .update(vals, synchronize_session=False)
+            )
+            db.commit()
+            return (updated == 1), (updated != 1)
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            logger.warning("构建收尾写入失败(实例 #%s)，将清理 compose 残留: %s", instance_id, e)
+            return False, True
     finally:
         db.close()
 
@@ -583,11 +675,12 @@ def _build_and_up_thread(instance_id: int, benchmark_dir: str, project_name: str
                          normalized_path: str, override_path: str, work_dir: str, flag: str) -> None:
     """后台线程：build + up，更新 DB。使用规范化 compose + override + project-directory。
 
-    连接池安全（勿回退）：build/up 可能耗时数十分钟（build timeout 3600s），
-    期间绝不持有 DB 会话，否则每次构建都长期占死一个池连接；
-    需要读写 DB 时才开短会话，用完立即归还。
+    连接与竞态护栏（勿回退）：
+    - build/up 可能耗时数十分钟（build timeout 3600s），期间绝不持有 DB 会话；
+    - up 前与收尾时以"仍为 creating"为准：并发 stop/remove 后放弃并清理
+      compose 残留，防止把 removed/stopped 实例复活成 running；
+    - 等 running 阶段改用单次全量快照轮询（不再逐次按 label 查询）。
     """
-    from . import instance_service
     common_args = compose_cmd() + [
         "-p", project_name,
         "--project-directory", benchmark_dir,
@@ -610,6 +703,9 @@ def _build_and_up_thread(instance_id: int, benchmark_dir: str, project_name: str
         "--build-arg", "NO_PROXY=*",
     ]
     try:
+        # ---- 阶段 0：确认仍是 creating（用户可能刚创建即删除）----
+        if not _build_is_creating(instance_id):
+            return
         # ---- 阶段 1：build（长耗时，不持有任何 DB 会话）----
         rc, out = _run_cmd(build_args, cwd=benchmark_dir, timeout=3600)
         if rc != 0:
@@ -622,8 +718,15 @@ def _build_and_up_thread(instance_id: int, benchmark_dir: str, project_name: str
             except Exception:  # noqa: BLE001
                 pass
             return
-        # ---- 阶段 2：up（同上，不持有会话）----
+        # ---- 阶段 2：up（同上，不持有会话）；先复查仍是 creating ----
         # 不用 --wait（会因 healthcheck 失败如镜像缺 curl 而误判启动失败）
+        if not _build_is_creating(instance_id):
+            # 并发 stop/remove 发生在 build 期间：不启动新栈
+            try:
+                _force_remove_project(project_name)
+            except Exception:  # noqa: BLE001
+                pass
+            return
         up_args = common_args + ["up", "-d"]
         rc, out = _run_cmd(up_args, cwd=benchmark_dir, timeout=300)
         if rc != 0:
@@ -634,13 +737,20 @@ def _build_and_up_thread(instance_id: int, benchmark_dir: str, project_name: str
             except Exception:  # noqa: BLE001
                 pass
             return
-        # ---- 阶段 3：等容器实际进入 running 状态（短轮询，不依赖 healthcheck）----
+        # ---- 阶段 3：等容器实际进入 running 状态（快照轮询，不依赖 healthcheck）----
         import time as _t
+        rows = []
         running = False
         for _ in range(10):
             _t.sleep(1)
-            cs = _compose_containers(project_name)
-            if cs and any(c.get("status") == "running" for c in cs):
+            try:
+                rows = [
+                    r for r in docker_service.snapshot_containers()
+                    if (r.get("labels") or {}).get("com.docker.compose.project") == project_name
+                ]
+            except DockerError:
+                continue
+            if rows and any(r.get("state") == "running" for r in rows):
                 running = True
                 break
         if not running:
@@ -650,41 +760,21 @@ def _build_and_up_thread(instance_id: int, benchmark_dir: str, project_name: str
             except Exception:  # noqa: BLE001
                 pass
             return
-        # 回填主容器 id（up 刚完成时容器列表可能短暂为空，重试一次）
-        cs = _compose_containers(project_name)
-        if not cs:
-            _t.sleep(2)
-            cs = _compose_containers(project_name)
-        container_id = cs[0]["id"] if cs else None
+        container_id = rows[0]["id"] if rows else None
 
-        # ---- 阶段 4：短会话回填结果 ----
-        from ..database import SessionLocal
-        db = SessionLocal()
-        try:
-            inst = db.query(models.Instance).filter(models.Instance.id == instance_id).first()
-            if not inst:
-                return
-            if container_id:
-                inst.container_id = container_id
-            # 构建耗时不吃掉存活时长：running 时按原定超时重新起算
-            #（原定超时 = 提交时的 expires_at - started_at，受 max_instance_timeout 约束）
-            if inst.started_at is not None and inst.expires_at is not None:
-                from datetime import timedelta
-                from . import instance_service as _isvc
-                planned = (inst.expires_at - inst.started_at).total_seconds()
-                try:
-                    planned = min(planned, RuntimeSettings(db).max_instance_timeout)
-                except Exception:  # noqa: BLE001
-                    pass
-                if planned < 60:
-                    planned = 60
-                inst.expires_at = _isvc._to_naive_utc(_isvc._now() + timedelta(seconds=planned))
-            inst.status = "running"
-            inst.last_error = ""
-            db.commit()
-        finally:
-            db.close()
+        # ---- 阶段 4：条件收尾（不再无条件写 running）----
+        written, cleanup_needed = _build_finalize_running(instance_id, container_id)
+        if cleanup_needed:
+            # 记录已被并发 stop/remove/purge：清掉刚 up 的栈，防复活与泄漏
+            try:
+                _force_remove_project(project_name)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if written and container_id is None:
+            logger.warning("up 已就绪但容器列表为空(实例 #%s)，等待状态同步回填", instance_id)
     except Exception as e:  # noqa: BLE001
+        logger.exception("后台构建异常(实例 #%s)", instance_id)
         _mark_build_failed(instance_id, f"后台构建异常: {e}")
 
 

@@ -44,6 +44,7 @@ _NEW_INSTANCE_COLUMNS = {
     "benchmark_id": "VARCHAR(64)",
     "work_dir": "VARCHAR(256)",
     "flag": "VARCHAR(128)",
+    "build_failed": "BOOLEAN DEFAULT 0 NOT NULL",
 }
 
 

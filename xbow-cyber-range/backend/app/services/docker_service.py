@@ -35,28 +35,67 @@ def _prune_reserved(now: float) -> None:
 
 
 class DockerService:
-    """单例式 Docker 客户端封装。"""
+    """单例式 Docker 客户端封装。
+
+    分层超时（勿回退为单一 client）：
+    - fast：只读状态查询（列表/状态/ports/stats），daemon 卡顿时快速失败；
+    - mid：stop/restart/remove 等生命周期写；
+    - long：拉镜像/创建/commit/logs/exec 等较慢操作（即历史的 self.client）。
+    docker-py 缺省 timeout=60s，曾导致单次状态查询阻塞 60s。
+    """
 
     def __init__(self) -> None:
         self._client: Optional[docker.DockerClient] = None
+        self._fast: Optional[docker.DockerClient] = None
+        self._mid: Optional[docker.DockerClient] = None
+
+    def _make(self, timeout: int) -> docker.DockerClient:
+        try:
+            c = docker.DockerClient(base_url=settings.docker_host, timeout=timeout)
+            c.ping()
+            return c
+        except Exception as e:  # noqa: BLE001
+            self.reset()
+            raise DockerError(f"无法连接 Docker ({settings.docker_host}): {e}") from e
 
     @property
     def client(self) -> docker.DockerClient:
+        """long 超时客户端（兼容旧调用名）。"""
         if self._client is None:
-            try:
-                self._client = docker.DockerClient(base_url=settings.docker_host)
-                self._client.ping()
-            except Exception as e:  # noqa: BLE001
-                raise DockerError(f"无法连接 Docker ({settings.docker_host}): {e}") from e
+            self._client = self._make(settings.docker_timeout_long)
         return self._client
+
+    @property
+    def fast(self) -> docker.DockerClient:
+        """短超时客户端，仅用于只读状态查询。"""
+        if self._fast is None:
+            self._fast = self._make(settings.docker_timeout_fast)
+        return self._fast
+
+    @property
+    def mid(self) -> docker.DockerClient:
+        """中等超时客户端，用于容器生命周期写操作。"""
+        if self._mid is None:
+            self._mid = self._make(settings.docker_timeout_mid)
+        return self._mid
 
     def reset(self) -> None:
         self._client = None
+        self._fast = None
+        self._mid = None
 
     # ---- 基础信息 ----
     def ping(self) -> bool:
         try:
             self.client.ping()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def ping_fast(self) -> bool:
+        """短超时连通性检查，用于 reaper 决定是否跳过本轮（避免 daemon 卡顿时逐实例硬等）。"""
+        try:
+            self.fast.ping()
             return True
         except Exception:  # noqa: BLE001
             return False
@@ -100,7 +139,7 @@ class DockerService:
         """已分配的宿主端口（来自所有正在运行的容器）。"""
         used = set()
         try:
-            for c in self.client.containers.list(all=True):
+            for c in self.fast.containers.list(all=True):
                 ports = c.attrs.get("NetworkSettings", {}).get("Ports", {}) or {}
                 for _, bindings in ports.items():
                     if not bindings:
@@ -111,8 +150,8 @@ class DockerService:
                                 used.add(int(b["HostPort"]))
                             except (TypeError, ValueError):
                                 pass
-        except APIError:
-            pass
+        except Exception as e:  # noqa: BLE001
+            raise DockerError(f"查询宿主端口占用失败: {e}") from e
         return used
 
     def allocate_ports(
@@ -258,50 +297,95 @@ class DockerService:
             return None
 
     def container_status(self, container_id: str) -> str:
-        c = self.get_container(container_id)
-        if not c:
-            return "removed"
+        """权威状态查询：仅"容器确实不存在"(404/NotFound) 才返回 removed。
+
+        Docker 临时故障（APIError/连接失败）会抛 DockerError，由调用方保持
+        原状态——此前把它们当成 removed，曾使仍运行的实例永久脱离同步与回收。
+        使用 inspect 结果（自带 State.Status），不再 reload，减少一次 API 调用。
+        """
         try:
-            c.reload()
-            return c.status or "unknown"
-        except Exception:  # noqa: BLE001
-            return "unknown"
+            c = self.fast.containers.get(container_id)
+        except NotFound:
+            return "removed"
+        except Exception as e:  # noqa: BLE001
+            raise DockerError(f"查询容器状态失败: {e}") from e
+        attrs = c.attrs or {}
+        state = attrs.get("State")
+        if isinstance(state, dict):
+            return (state.get("Status") or "unknown")
+        return (state or "unknown")
 
     def stop(self, container_id: str, timeout: int = 10) -> None:
-        c = self.get_container(container_id)
-        if not c:
+        try:
+            c = self.mid.containers.get(container_id)
+        except NotFound:
             return
+        except Exception as e:  # noqa: BLE001
+            raise DockerError(f"停止失败: {e}") from e
         try:
             c.stop(timeout=timeout)
+        except NotFound:
+            return
         except Exception as e:  # noqa: BLE001
             raise DockerError(f"停止失败: {e}") from e
 
     def start(self, container_id: str) -> None:
-        c = self.get_container(container_id)
-        if not c:
+        try:
+            c = self.mid.containers.get(container_id)
+        except NotFound:
             raise DockerError("容器不存在")
+        except Exception as e:  # noqa: BLE001
+            raise DockerError(f"启动失败: {e}") from e
         try:
             c.start()
         except Exception as e:  # noqa: BLE001
             raise DockerError(f"启动失败: {e}") from e
 
     def restart(self, container_id: str, timeout: int = 10) -> None:
-        c = self.get_container(container_id)
-        if not c:
+        try:
+            c = self.mid.containers.get(container_id)
+        except NotFound:
             raise DockerError("容器不存在")
+        except Exception as e:  # noqa: BLE001
+            raise DockerError(f"重启失败: {e}") from e
         try:
             c.restart(timeout=timeout)
         except Exception as e:  # noqa: BLE001
             raise DockerError(f"重启失败: {e}") from e
 
     def remove(self, container_id: str, force: bool = True) -> None:
-        c = self.get_container(container_id)
-        if not c:
-            return
         try:
-            c.remove(force=force)
+            c = self.mid.containers.get(container_id)
+        except NotFound:
+            return
         except Exception as e:  # noqa: BLE001
             raise DockerError(f"删除失败: {e}") from e
+        try:
+            c.remove(force=force)
+        except NotFound:
+            return
+        except Exception as e:  # noqa: BLE001
+            raise DockerError(f"删除失败: {e}") from e
+
+    def snapshot_containers(self) -> List[dict]:
+        """单次全量容器快照（/containers/json?all=1），供集中状态同步使用。
+
+        返回 [{id, state, labels}]；查询失败抛 DockerError。用一次 API
+        替代此前状态同步的逐实例 2N+ 次调用（N+1 热点）。
+        """
+        try:
+            cs = self.fast.containers.list(all=True)
+        except Exception as e:  # noqa: BLE001
+            raise DockerError(f"查询容器列表失败: {e}") from e
+        out = []
+        for c in cs:
+            attrs = c.attrs or {}
+            out.append({
+                "id": (attrs.get("Id") or c.id or "")[:12],
+                "state": attrs.get("State") or "",
+                "labels": dict(attrs.get("Labels") or {}),
+            })
+        return out
 
     def remove_image(self, ref: str, force: bool = True) -> bool:
         """删除本地镜像，ref 可为 repo:tag 或镜像 id（短/长）。返回是否尝试删除。
@@ -333,13 +417,12 @@ class DockerService:
 
     # ---- 端口绑定读取 ----
     def get_port_bindings(self, container_id: str) -> Dict[int, int]:
-        c = self.get_container(container_id)
-        if not c:
-            return {}
         try:
-            c.reload()
-        except Exception:  # noqa: BLE001
-            pass
+            c = self.fast.containers.get(container_id)
+        except NotFound:
+            return {}
+        except Exception as e:  # noqa: BLE001
+            raise DockerError(f"查询容器端口失败: {e}") from e
         ports = c.attrs.get("NetworkSettings", {}).get("Ports", {}) or {}
         out: Dict[int, int] = {}
         for key, bindings in ports.items():
@@ -360,9 +443,12 @@ class DockerService:
 
     # ---- 资源监控 ----
     def stats(self, container_id: str) -> dict:
-        c = self.get_container(container_id)
-        if not c:
+        try:
+            c = self.fast.containers.get(container_id)
+        except NotFound:
             return {}
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"docker 不可达: {e}"}
         try:
             s = c.stats(stream=False)
         except Exception as e:  # noqa: BLE001

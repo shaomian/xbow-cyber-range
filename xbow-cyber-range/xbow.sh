@@ -76,7 +76,7 @@ Commands:
 
 Options for start/restart:
   --prod         Production mode: build frontend, backend runs without --reload
-  --preview      With --prod: serve frontend/dist on :5173 via `vite preview`
+  --preview      Implies --prod: serve frontend/dist on :5173 via `vite preview`
                  (same URL and /api proxy as dev, but bundled assets - use this
                  instead of exposing the Vite dev server in production)
   --no-build     (with --prod) skip frontend build
@@ -244,7 +244,7 @@ start_backend() {
   if command -v curl >/dev/null 2>&1; then
     for i in $(seq 1 30); do
       pid_alive "$pid" || die "backend exited during startup; see $BACKEND_LOG"
-      if curl -fsS "http://127.0.0.1:$BACKEND_PORT/api/health" >/dev/null 2>&1; then
+      if curl -fsS "http://127.0.0.1:$BACKEND_PORT/api/health/ready" >/dev/null 2>&1; then
         ok "backend ready (pid $pid)."
         return 0
       fi
@@ -284,11 +284,20 @@ start_frontend() {  # <dev|preview>
   sleep 2
   pid_alive "$pid" || die "frontend exited right after start; see $FRONTEND_LOG"
 
+  # 就绪判定：端口监听 + 通过 5173 能取到前端入口（strictPort 已防端口漂移）。
+  # 仅凭端口判断曾被"外部进程占端口"误导；curl 优先，缺失回退端口判断。
   for i in $(seq 1 30); do
     pid_alive "$pid" || die "frontend exited during startup; see $FRONTEND_LOG"
     if port_in_use "$FRONTEND_PORT"; then
-      ok "frontend ready (pid $pid)."
-      return 0
+      if command -v curl >/dev/null 2>&1; then
+        if curl -fsS --max-time 3 "http://127.0.0.1:$FRONTEND_PORT/login" >/dev/null 2>&1; then
+          ok "frontend ready (pid $pid)."
+          return 0
+        fi
+      else
+        ok "frontend ready (pid $pid)."
+        return 0
+      fi
     fi
     sleep 1
   done
@@ -391,6 +400,23 @@ cmd_logs() {
   esac
 }
 
+# ---------- frontend dist 构建（staging + 切换，避免边写边服务） ----------
+build_frontend() {
+  # 构建到 dist_next，成功后由 swap_dist 原子切换；失败保留现有 dist
+  (cd "$FRONTEND_DIR" && npm run build -- --outDir dist_next --emptyOutDir)
+}
+
+swap_dist() {
+  local d="$FRONTEND_DIR/dist_next"
+  [ -d "$d" ] || return 0
+  if [ -d "$FRONTEND_DIR/dist" ]; then
+    rm -rf "$FRONTEND_DIR/dist.old"
+    mv "$FRONTEND_DIR/dist" "$FRONTEND_DIR/dist.old"
+  fi
+  mv "$d" "$FRONTEND_DIR/dist"
+  ok "frontend dist switched (previous kept at dist.old)"
+}
+
 cmd_start() {
   detect_python
   check_docker
@@ -398,12 +424,17 @@ cmd_start() {
   if [ "$MODE" = "dev" ]; then
     detect_node
     setup_frontend
+  elif [ "$PREVIEW" = true ]; then
+    # preview 运行时需要 node/vite 在场，即使复用现有 dist（--no-build）
+    detect_node
+    setup_frontend
+    if [ "$NO_BUILD" != "true" ]; then
+      build_frontend && swap_dist
+    fi
   elif [ "$NO_BUILD" != "true" ]; then
     detect_node
     setup_frontend
-    log "building frontend (production) ..."
-    (cd "$FRONTEND_DIR" && npm run build)
-    ok "frontend built -> frontend/dist"
+    build_frontend && swap_dist
   fi
 
   if [ "$PREVIEW" = true ] && [ ! -f "$FRONTEND_DIR/dist/index.html" ]; then
@@ -464,8 +495,21 @@ EOF
 }
 
 cmd_restart() {
+  # prod 模式：先构建并校验产物，成功才停旧服务（把构建移出停机窗口）。
+  # 构建失败则保留现有版本、放弃重启。
+  if [ "$MODE" = "prod" ] && [ "$NO_BUILD" != "true" ]; then
+    detect_node
+    setup_frontend
+    log "building frontend before swap (production) ..."
+    if ! (cd "$FRONTEND_DIR" && npm run build -- --outDir dist_next --emptyOutDir); then
+      warn "frontend build failed; keeping current version and aborting restart."
+      exit 1
+    fi
+    NO_BUILD=true   # 供 cmd_start 复用刚构建的产物
+  fi
   cmd_stop
   sleep 1
+  swap_dist
   cmd_start
 }
 

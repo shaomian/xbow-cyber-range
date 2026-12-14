@@ -47,7 +47,11 @@ def _to_out(inst: models.Instance, rs=None) -> schemas.InstanceOut:
             out.status = "removed"
         return out
     # 单容器实例
-    real = docker_service.container_status(inst.container_id) if inst.container_id else "removed"
+    try:
+        real = docker_service.container_status(inst.container_id) if inst.container_id else "removed"
+    except DockerError:
+        # 查询失败保持 DB 状态，不误判为 removed
+        return out
     if real == "running":
         out.status = "running"
     elif real in {"exited", "dead"} and inst.status not in {"stopped", "removed"}:
@@ -113,8 +117,12 @@ def get_instance(
     inst = instance_service.get_instance(db, instance_id, user)
     if not inst:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "实例不存在")
-    instance_service._apply_runtime_status(inst)
-    db.commit()
+    try:
+        instance_service._apply_runtime_status(inst)
+        db.commit()
+    except DockerError:
+        # Docker 临时故障：保持 DB 状态返回，避免详情页 500
+        db.rollback()
     out = _to_out(inst, rs)
     # compose 实例：回填运行中的服务名列表（详情页终端服务选择用）
     if inst.kind == "compose" and inst.project_name:

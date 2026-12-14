@@ -164,7 +164,10 @@ def _list_instances(only_active: bool = False) -> List[Dict[str, Any]]:
         instance_service.sync_all_status(db)
         insts = instance_service.list_instances(db, user, only_active=only_active)
         rs = _runtime_settings(db)
-        return [_inst_to_dict(i, refresh_runtime=True, rs=rs) for i in insts]
+        # 状态来自本轮集中同步（单次全量 FastAPI 查询），
+        # 不逐行 refresh_runtime：那会退化为 N 次 Docker 调用风暴。
+        # 需要单个实例的实时状态时用 get_instance。
+        return [_inst_to_dict(i, refresh_runtime=False, rs=rs) for i in insts]
     finally:
         db.close()
 

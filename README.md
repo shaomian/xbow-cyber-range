@@ -52,8 +52,11 @@ xbow-cyber-range/
 │   │   ├── pages/               # Login Dashboard Templates Instances InstanceDetail Users Settings
 │   │   ├── App.tsx              # 路由 + 守卫
 │   │   └── main.tsx
-│   └── vite.config.ts           # 含 /api 代理到 8000
-└── start.bat                    # 一键启动（Windows）
+│   └── vite.config.ts           # dev/preview 均含 /api 代理到 8000（strictPort）
+├── xbow.sh                      # Linux/macOS 服务管理器（start/stop/restart/status/logs）
+├── xbow.bat / xbow.ps1          # Windows 服务管理器（与 xbow.sh 对齐）
+├── deploy/                      # 生产部署示例（nginx 配置 / systemd 单元）
+└── backend/tests/               # 回归测试（pytest）
 ```
 
 ## 快速开始
@@ -95,7 +98,20 @@ npm run dev
 - 默认账号：`admin / admin123`（**请尽快在「用户管理」改密码**）
 
 ### Windows 一键启动
-直接双击 `start.bat`。
+直接双击 `xbow.bat`（Windows 管理器，逻辑在 `xbow.ps1`）；Linux/macOS 用 `./xbow.sh`。
+
+子命令：`start [--prod [--preview]] / stop / restart / status / logs / install`。
+
+## 生产部署（推荐）
+
+**不要把 `npm run dev`（:5173）直接暴露公网**：dev server 会按需转换并分发源码模块，冷态加载极慢且泄露源码。正确入口二选一：
+
+1. **Nginx 方式（推荐）**：`npm run build` 后由 nginx 服务 `frontend/dist` 并反代 `/api` 到 `127.0.0.1:8000`，配置见 `deploy/nginx-xbow.conf`；backend 用 systemd 托管（`deploy/xbow-backend.service`，仅监听 127.0.0.1）。
+2. **过渡方式**：`./xbow.sh start --prod --preview` —— 同一 5173 地址，但服务的是打包产物（`vite preview`），适合内网/临时验收。
+
+发布脚本已把前端构建移出停机窗口：`./xbow.sh restart --prod [--preview]` 会先构建到 `dist_next`，成功后才停旧服务并原子切换 `dist`（旧产物保留在 `dist.old`）。
+
+> 公网部署务必修改默认管理员密码与 `XBOW_CYBER_RANGE_SECRET_KEY`，并用 HTTPS 转发。
 
 ## 配置说明
 

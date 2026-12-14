@@ -4,13 +4,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import suppress
 from pathlib import Path
+from typing import Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
 
 from . import models
 from .config import settings
+from .database import SessionLocal, init_db
+from .services import instance_service
+from .services.docker_service import docker_service
 from .api import auth as auth_api
 from .api import benchmarks as benchmarks_api
 from .api import exec as exec_api
@@ -19,8 +25,6 @@ from .api import settings as settings_api
 from .api import snapshots as snapshots_api
 from .api import stats as stats_api
 from .api import templates as templates_api
-from .database import SessionLocal, init_db
-from .services import instance_service
 from . import mcp_server as mcp_server_module
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -56,12 +60,14 @@ async def _mcp_trailing_slash_normalizer(request, call_next):
 
 @app.middleware("http")
 async def _slow_request_logger(request, call_next):
-    """记录慢请求（默认 >2s）到 backend 日志，用于区分"卡在应用内"还是"卡在网络/代理"。
+    """记录慢请求（默认 >2s）到 backend 日志，作为分层定位的辅助信号。
 
-    前端反馈"转圈 1 分多钟"时，对照浏览器点击时间与本日志的时间戳/耗时：
-    - 日志里请求出现得晚（点击后几十秒才打印）= 请求根本没及时到达后端，
-      问题在 DNS/TLS/代理(nginx)/云网络，与后端代码无关；
-    - 日志里请求立即出现但耗时很长 = 后端处理慢，看该行 path 定位端点。
+    注意读数含义：本日志记录的是"进入 handler 到调用返回"的耗时，且只在
+    请求结束时输出——它不能单独证明请求是"晚到达"还是"晚处理完成"。
+    定位"转圈"问题时，应结合：
+    - uvicorn access 行（同样在请求结束时打印）与浏览器点击时间对照；
+    - 若有反代，用其 $request_time / $upstream_response_time 区分网络与本应用；
+    - 本应用内耗时大时，路径即元凶；耗时小则问题在到达路径（DNS/TLS/代理）。
     """
     start = time.perf_counter()
     try:
@@ -143,9 +149,12 @@ def _create_default_admin() -> None:
 def _reaper_pass() -> None:
     """一轮状态同步 + 过期回收。
 
-    同步函数，含大量阻塞 Docker 调用，绝不能直接在事件循环里执行，
-    必须放工作线程（见 _reaper_loop 注释）。
+    同步函数，含大量阻塞 Docker 调用，只能在后台线程执行（必须放 worker）。
     """
+    # daemon 卡死时会快速失败（fast 超时），本轮整体跳过，保留 DB 原状态
+    if not docker_service.ping_fast():
+        logger.warning("Docker 守护进程不可达，本轮跳过状态同步/回收（保留原状态）")
+        return
     db = SessionLocal()
     try:
         # 先同步状态：让重启后残留的 running/creating/paused/restarting/partial
@@ -163,23 +172,23 @@ def _reaper_pass() -> None:
 def _sync_all_status_once() -> None:
     db = SessionLocal()
     try:
-        # 启动时强制同步一次（不受节流影响），把环境重启前残留的状态纠正掉
+        # 启动时强制同步一次（等锁并绕过节流），把环境重启前残留的状态纠正掉
         instance_service.sync_all_status(db, min_interval=0)
     finally:
         db.close()
 
 
-async def _reaper_loop() -> None:
-    """后台定时扫描过期实例并停止；同时周期性同步 DB 状态与 docker 实际状态。
+_reaper_task: Optional["asyncio.Task"] = None
 
-    连接池/事件循环安全（勿回退）：每轮工作是同步 docker 调用——
-    sync_all_status 逐实例查 docker（含历史 exited/stopped 记录），
-    reap_expired 逐个 stop（单容器 docker stop 最长等 10s，
-    compose stop 子进程最长 120s）。曾直接在事件循环上同步执行，
-    闲置期间实例集中过期后，reaper 一轮可阻塞事件循环数分钟，
-    期间所有 HTTP 请求冻结——表现为"隔段时间没访问，首次打开
-    转圈几分钟才出登录页"。必须 to_thread。
-    """
+
+async def _reaper_worker() -> None:
+    """后台状态同步/回收 worker：不阻塞服务就绪，shutdown 时被取消。"""
+    global _reaper_task
+    try:
+        await asyncio.to_thread(_sync_all_status_once)
+        logger.info("启动时已同步实例状态")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("启动时同步实例状态失败: %s", e)
     interval = max(5, settings.reaper_interval_seconds)
     while True:
         await asyncio.sleep(interval)
@@ -188,19 +197,50 @@ async def _reaper_loop() -> None:
 
 @app.on_event("startup")
 async def _start_reaper() -> None:
-    # 启动时立即同步一次实例状态：覆盖环境重启 / Docker daemon 重启后
-    # DB 中仍残留 running/creating 但容器实际已退出 的情况，避免 web 显示陈旧状态。
-    try:
-        await asyncio.to_thread(_sync_all_status_once)
-        logger.info("启动时已同步实例状态")
-    except Exception as e:  # noqa: BLE001
-        logger.warning("启动时同步实例状态失败: %s", e)
-    asyncio.create_task(_reaper_loop())
+    """启动后台同步/回收任务。
+
+    之前直接 `await to_thread(整轮扫描)` 会阻塞 uvicorn 的 startup 完成：
+    旧库实例多/Docker 卡顿时，服务长时间不可用。改为后台任务立即返回。
+    """
+    global _reaper_task
+    _reaper_task = asyncio.create_task(_reaper_worker())
+    logger.info("后台实例状态同步/回收任务已启动（不阻塞服务就绪）")
+
+
+@app.on_event("shutdown")
+async def _stop_reaper() -> None:
+    global _reaper_task
+    if _reaper_task is None:
+        return
+    task, _reaper_task = _reaper_task, None
+    task.cancel()
+    # 注意：await 被取消的 task 会抛 CancelledError（3.12 中是 BaseException，
+    # suppress(Exception) 压不住），必须用 BaseException 兜住，否则
+    # lifespan shutdown 会以 CancelledError 失败（TestClient 下必现）。
+    with suppress(BaseException):  # noqa: BLE001
+        await asyncio.wait_for(task, timeout=10)
+    logger.info("后台实例状态同步/回收任务已停止")
 
 
 @app.get("/api/health")
 def health() -> dict:
     return {"status": "ok", "app": settings.app_name}
+
+
+@app.get("/api/health/ready")
+def health_ready() -> dict:
+    """真实就绪探测：至少验证 DB 可用（连接池耗尽/锁死时返回 503）。
+
+    以前的 /api/health 不触 DB，连接池耗尽时仍返回 ok，曾掩盖故障。
+    """
+    db = SessionLocal()
+    try:
+        db.execute(text("SELECT 1")).close()
+        return {"status": "ready", "db": "ok", "app": settings.app_name}
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"db not ready: {e}")
+    finally:
+        db.close()
 
 
 # 挂载路由

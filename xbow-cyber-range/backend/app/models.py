@@ -91,6 +91,9 @@ class Instance(Base):
     benchmark_id = Column(String(64), nullable=True)  # XBEN-xxx-24
     work_dir = Column(String(256), nullable=True)  # compose override 工作目录
     flag = Column(String(128), nullable=True)  # 启动时使用的 flag（便于用户核对）
+    # 构建失败的终态标记：资源已被清理，状态同步不得把它收敛成 removed
+    #（否则失败原因 last_error 会从列表消失）。见 _apply_runtime_status。
+    build_failed = Column(Boolean, default=False, nullable=False)
 
     user = relationship("User", back_populates="instances")
     template = relationship("Template", back_populates="instances")

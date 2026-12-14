@@ -6,6 +6,9 @@ export default defineConfig({
   server: {
     port: 5173,
     host: "0.0.0.0",
+    // 严格端口：被占用时直接报错而不是静默漂移到 5174（否则外部端口预检与
+    // 就绪检查都会被误导）。
+    strictPort: true,
     proxy: {
       "/api": {
         target: "http://127.0.0.1:8000",
@@ -19,6 +22,7 @@ export default defineConfig({
   preview: {
     port: 5173,
     host: "0.0.0.0",
+    strictPort: true,
     proxy: {
       "/api": {
         target: "http://127.0.0.1:8000",

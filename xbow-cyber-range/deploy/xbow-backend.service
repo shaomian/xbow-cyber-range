@@ -1,0 +1,37 @@
+# systemd 服务示例：backend（生产，不依赖 xbow.sh 后台进程）
+# 用法：
+#   cp deploy/xbow-backend.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now xbow-backend
+#
+# 说明：
+# - ExecStart 前确保 venv 依赖已装：cd backend && ./../xbow.sh install
+# - Environment 中的 DB/secret 走 backend/.env（服务 WorkingDirectory=backend 自动读取）
+# - 如需 MCP HTTP，请在 backend/.env 配置 XBOW_CYBER_RANGE_MCP_HTTP_TOKEN；
+#   nginx 需增加对应 location（本示例未包含 /mcp）
+#
+# 更新流程（不停机构建前端）：
+#   git pull
+#   (cd frontend && npm ci && npm run build -- --outDir dist_next --emptyOutDir)
+#   mv dist dist.old && mv dist_next dist      # 或用 nginx 现有目录轮换
+#   systemctl restart xbow-backend
+
+[Unit]
+Description=XBow CyberRange backend (uvicorn)
+After=network-online.target docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/root/xbow-cyber-range/backend
+# 与反代配合：仅监听本机，避免 8000/5173 直接暴露公网
+ExecStart=/root/xbow-cyber-range/backend/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=3
+User=root
+StandardOutput=append:/root/xbow-cyber-range/backend/backend.log
+StandardError=append:/root/xbow-cyber-range/backend/backend.err.log
+# 防慢构建拖垮整机：构建任务在独立后台线程，OOM 由 docker 侧守护
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

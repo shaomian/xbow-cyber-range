@@ -13,6 +13,8 @@ env/
 # ---- Node ----
 node_modules/
 dist/
+dist_next/
+dist.old/
 build/
 .vite/
 *.tsbuildinfo

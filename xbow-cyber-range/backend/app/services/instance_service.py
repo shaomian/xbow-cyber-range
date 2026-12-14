@@ -1,6 +1,7 @@
 """实例业务逻辑：启动、超时、续期、倒计时、停止、删除、同步状态。"""
 from __future__ import annotations
 
+import logging
 import os
 import secrets
 import threading
@@ -14,6 +15,23 @@ from .. import models, schemas
 from ..config import settings
 from ..deps import RuntimeSettings
 from .docker_service import DockerError, docker_service
+
+logger = logging.getLogger("xbow_cyber_range.instance")
+
+_COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
+_RUNNING = "running"
+
+
+def _index_snapshot(snapshot: List[dict]) -> dict:
+    """把 /containers/json 快照建立索引：按 id 前缀与 compose 项目分组。"""
+    by_id: dict = {}
+    by_project: dict = {}
+    for row in snapshot or []:
+        by_id[(row.get("id") or "")[:12]] = row
+        project = (row.get("labels") or {}).get(_COMPOSE_PROJECT_LABEL)
+        if project:
+            by_project.setdefault(project, []).append(row)
+    return {"by_id": by_id, "by_project": by_project}
 
 
 def _now() -> datetime:
@@ -86,49 +104,96 @@ def _set_stopped_now(inst: models.Instance) -> None:
     inst.stopped_at = _to_naive_utc(_now())
 
 
-def _apply_runtime_status(inst: models.Instance) -> None:
-    """用 docker 实际状态同步 DB 字段（不提交）。"""
+def _apply_runtime_status(inst, snapshot: Optional[dict] = None) -> bool:
+    """按 Docker 快照修正实例的显示状态（不提交）。返回是否发生修改。
+
+    权威语义（勿回退）：
+    - 仅当快照（/containers/json?all=1，全量包含已停止容器）中不存在该容器时，
+      才判定 removed；Docker 查询失败抛 DockerError，保持原状态——
+      此前临时故障被解释为 removed，曾让活实例永久脱离同步与过期回收；
+      removed 之后 sync_all_status/reap_expired 都不会再扫描它。
+    - compose 中 build 失败的记录（build_failed=True）资源已被清理，
+      保持 exited 终态并保留 last_error 供用户查看，不再收敛为 removed。
+    """
+    if snapshot is None:
+        snapshot = docker_service.snapshot_containers()
+    snap = _index_snapshot(snapshot)
+    changed = False
+
     if inst.kind == "compose":
-        from . import benchmark_service
-        # 构建中（creating）不覆盖：build 期间无运行容器，compose_status 会误判为 removed
+        # 构建中（creating）不覆盖：build 期间无运行容器，会误判为 removed
         if inst.status == "creating":
-            return
-        if inst.project_name:
-            real = benchmark_service.compose_status(inst.project_name)
-            # 顺带回填主 container_id（构建线程可能因时序未拿到，这里补齐）
-            if real in ("running", "partial") and not inst.container_id:
-                try:
-                    cs = benchmark_service._compose_containers(inst.project_name)
-                    if cs:
-                        inst.container_id = cs[0]["id"]
-                except Exception:  # noqa: BLE001
-                    pass
-            if real == "running":
-                inst.status = "running"
-            elif real == "partial":
-                inst.status = "partial"
-            elif real in ("stopped", "exited"):
-                if inst.status not in ("stopped", "removed"):
-                    inst.status = "stopped"
-                    if not inst.stopped_at:
-                        inst.stopped_at = _to_naive_utc(_now())
-            elif real == "removed":
+            return False
+        rows = snap["by_project"].get(inst.project_name or "", []) if inst.project_name else []
+        states = [r.get("state") or "" for r in rows]
+        if not states:
+            if inst.build_failed:
+                # 失败构建：资源已被清理（compose 项目为空），保持终态与 last_error 可见
+                if inst.status not in ("stopped", "exited"):
+                    inst.status = "exited"
+                    inst.stopped_at = inst.stopped_at or _to_naive_utc(_now())
+                    changed = True
+                return changed
+            if inst.status != "removed":
                 inst.status = "removed"
-        return
+                inst.stopped_at = inst.stopped_at or _to_naive_utc(_now())
+                changed = True
+            return changed
+        running = sum(1 for s in states if s == _RUNNING)
+        all_dead = all(s in ("exited", "dead", "stopped") for s in states)
+        if running == len(states) and running > 0:
+            real = "running"
+        elif all_dead:
+            real = "stopped"
+        elif running > 0:
+            real = "partial"
+        else:
+            real = "stopped"
+        if real == "running":
+            new = "running"
+        elif real == "partial":
+            new = "partial"
+        elif real == "stopped":
+            new = "stopped"
+        else:  # pragma: no cover - 不可达分支
+            new = inst.status
+        if new == "running" and inst.status != "running":
+            inst.status = "running"; changed = True
+        elif new == "partial" and inst.status != "partial":
+            inst.status = "partial"; changed = True
+        elif real == "stopped":
+            if inst.status not in ("stopped", "removed"):
+                inst.status = "stopped"
+                inst.stopped_at = inst.stopped_at or _to_naive_utc(_now())
+                changed = True
+        # 顺带回填主容器 id（构建线程可能因时序未拿到，这里补齐）
+        if real in ("running", "partial") and not inst.container_id and rows:
+            inst.container_id = (rows[0].get("id") or "")[:12]
+            changed = True
+        return changed
+
     if not inst.container_id:
-        return
-    real = docker_service.container_status(inst.container_id)
-    if real in {"running"}:
-        inst.status = "running"
+        return False
+    row = snap["by_id"].get((inst.container_id or "")[:12])
+    if row is None:
+        if inst.status != "removed":
+            inst.status = "removed"
+            inst.stopped_at = inst.stopped_at or _to_naive_utc(_now())
+            changed = True
+        return changed
+    real = row.get("state") or ""
+    if real == _RUNNING:
+        if inst.status != "running":
+            inst.status = "running"; changed = True
     elif real in {"created", "paused", "restarting"}:
-        inst.status = real
+        if inst.status != real:
+            inst.status = real; changed = True
     elif real in {"exited", "dead"}:
         if inst.status not in {"stopped", "removed"}:
             inst.status = "exited"
-            if not inst.stopped_at:
-                inst.stopped_at = _to_naive_utc(_now())
-    elif real == "removed":
-        inst.status = "removed"
+            inst.stopped_at = inst.stopped_at or _to_naive_utc(_now())
+            changed = True
+    return changed
 
 
 def start_instance(
@@ -237,12 +302,18 @@ def stop_instance(db: Session, inst: models.Instance, timeout: int = 10) -> None
             benchmark_service.compose_stop(inst.project_name, inst.work_dir or "", _benchmark_dir(inst))
             # 兜底：compose stop 可能因 work_dir 文件缺失或 compose rc=0 但未实际停容器而没生效。
             # 操作后核对 docker，若仍有 running 容器则直接强停所有该 project 的容器。
+            # 查询失败（DockerError）不吞掉：视为"无法确认"，也做一次强停兜底。
+            leftover = None
             try:
                 leftover = benchmark_service._compose_containers(inst.project_name)
-                if any(c.get("status") == "running" for c in leftover):
-                    benchmark_service._force_stop_project(inst.project_name)
             except Exception:  # noqa: BLE001
-                pass
+                leftover = None
+            needs_force = leftover is None or any(c.get("status") == "running" for c in leftover)
+            if needs_force:
+                try:
+                    benchmark_service._force_stop_project(inst.project_name)
+                except Exception:  # noqa: BLE001
+                    pass
         _set_stopped_now(inst)
         db.commit()
         return
@@ -327,12 +398,17 @@ def remove_instance(db: Session, inst: models.Instance, force: bool = True) -> N
         if inst.project_name:
             benchmark_service.compose_down(inst.project_name, inst.work_dir or "", _benchmark_dir(inst))
             # 兜底：compose down 可能因文件缺失/异常 rc=0 但容器未删，操作后强删所有该 project 容器与网络。
+            # 查询失败（DockerError）不吞掉：视为"无法确认残留"，也做一次强删兜底。
+            leftover = None
             try:
                 leftover = benchmark_service._compose_containers(inst.project_name)
-                if leftover:
-                    benchmark_service._force_remove_project(inst.project_name)
             except Exception:  # noqa: BLE001
-                pass
+                leftover = None
+            if leftover is None or leftover:
+                try:
+                    benchmark_service._force_remove_project(inst.project_name)
+                except Exception:  # noqa: BLE001
+                    pass
         inst.status = "removed"
         inst.stopped_at = inst.stopped_at or _to_naive_utc(_now())
         db.commit()
@@ -470,44 +546,77 @@ def reap_expired(db: Session) -> List[int]:
 
 _SYNC_MIN_INTERVAL = 10.0  # 秒
 _sync_lock = threading.Lock()
-_last_sync_monotonic = 0.0
+_last_attempt_monotonic = 0.0
+_last_success_monotonic = 0.0
 
 
-def sync_all_status(db: Session, min_interval: float = _SYNC_MIN_INTERVAL) -> None:
+def sync_all_status(db: Session, min_interval: float = _SYNC_MIN_INTERVAL, force_wait: bool = False) -> None:
     """批量同步实例状态（用于列表刷新）。
 
     同步仍可能"活着"的实例：creating/running/paused/restarting/partial，
-    以及 exited（容器自行退出，可能已被 auto_remove/外部删除，需纠正为 removed）。
-    stopped 也纳入同步：compose 栈/容器可能已被外部删除（平台外 docker prune、
-    手动 compose down 等），这类记录显示状态会修正为 removed，但 DB 停留在
-    stopped 终态就永远无法收敛——导致"已删除"筛选（按 DB 状态过滤）查不到
-    它们、又无法直接清除。同步后 DB 与显示一致，僵尸记录自愈为 removed。
-    仅 removed 是终态，不再查 docker。
+    以及 exited/stopped（容器可能已被外部删除，需纠正为 removed）。
+    仅 removed 是终态，不再查 docker；build_failed 的失败记录保持终态。
 
-    性能护栏（勿回退）：前端仪表盘/实例页/靶场目录页都会 5s 级轮询调用本函数，
-    reaper 每 15s 也调用一次；函数内是逐实例的 docker 查询（历史 exited/stopped
-    记录也算），在实例积累较多的老库上开销很大。默认 min_interval 秒内只真正
-    同步一次，高频/并发请求直接跳过（状态最多滞后约 min_interval 秒，reaper
-    会持续在后台刷新）。启动等需要强一致的场景传 min_interval=0。
+    性能与正确性护栏（勿回退）：
+    - 前端仪表盘/实例页/靶场目录页都会 5s 级轮询调用本函数，reaper 每 15s
+      也调用一次。每轮通过 `snapshot_containers()` 一次全量查询完成
+      （此前是逐实例 2N+ 次 API 调用的 N+1 热点）。
+    - min_interval 秒内只发起一次扫描，并发/高频请求直接跳过（读到最近一次
+      结果）。失败也会更新 last_attempt：Docker 持续故障时不形成扫描风暴。
+    - min_interval=0 表示强制同步：阻塞等待当前 single-flight 完成后必然执行
+      一次（用于启动自愈），结果可通过 last_success 反映。
+    - Docker 查询失败时整体保持原 DB 状态（查询错误不写 removed）。
     """
-    global _last_sync_monotonic
-    if min_interval > 0 and time.monotonic() - _last_sync_monotonic < min_interval:
+    global _last_attempt_monotonic, _last_success_monotonic
+    now = time.monotonic()
+    if min_interval > 0 and now - _last_attempt_monotonic < min_interval:
         return
-    if not _sync_lock.acquire(blocking=False):
-        return  # 已有请求/线程正在同步，本轮直接复用最近结果
-    try:
-        if min_interval > 0 and time.monotonic() - _last_sync_monotonic < min_interval:
+    if force_wait or min_interval <= 0:
+        # 强制同步：等待正在进行的 single-flight 结束后再执行
+        if not _sync_lock.acquire(timeout=120):
+            logger.warning("状态同步强制请求等待锁超时，跳过本轮")
             return
-        insts = db.query(models.Instance).filter(
-            models.Instance.status.in_(["creating", "running", "paused", "restarting", "partial", "exited", "stopped"])
-        ).all()
+    else:
+        if not _sync_lock.acquire(blocking=False):
+            return
+    try:
+        if min_interval > 0 and time.monotonic() - _last_attempt_monotonic < min_interval:
+            return
+        _last_attempt_monotonic = time.monotonic()
+        try:
+            snapshot = docker_service.snapshot_containers()
+        except DockerError as e:
+            # Docker 不可用：保留原状态，本轮不产生任何 DB 写入
+            logger.warning("状态同步跳过（Docker 查询失败，保留原状态）: %s", e)
+            return
+        db.rollback()  # 清理进入本函数前可能遗留的半开事务，保证本轮读写一致
+        errors: list = []
+        insts = (
+            db.query(models.Instance)
+            .filter(
+                models.Instance.status.in_(
+                    ["creating", "running", "paused", "restarting", "partial", "exited", "stopped"]
+                )
+            )
+            .all()
+        )
         for inst in insts:
             try:
-                _apply_runtime_status(inst)
-            except Exception:  # noqa: BLE001
-                pass
-        db.commit()
-        _last_sync_monotonic = time.monotonic()
+                _apply_runtime_status(inst, snapshot)
+            except DockerError as e:
+                errors.append((inst.id, str(e)))
+            except Exception as e:  # noqa: BLE001
+                errors.append((inst.id, f"unexpected: {e}"))
+        try:
+            db.commit()
+            _last_success_monotonic = time.monotonic()
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            logger.warning("状态同步结果提交失败（保留原状态）: %s", e)
+            return
+        if errors:
+            sample = ", ".join(f"#{iid}: {msg}" for iid, msg in errors[:3])
+            logger.warning("状态同步部分失败（保留 %s 个实例的原状态）: %s%s", len(errors), sample, " ..." if len(errors) > 3 else "")
     finally:
         _sync_lock.release()
 

@@ -14,4 +14,17 @@ export default defineConfig({
       },
     },
   },
+  // `vite preview` 用构建产物 dist 提供服务（无需 nginx 的生产入口）。
+  // 与 dev 使用同一端口和 /api 代理（含 WebSocket 终端），保证前端地址不变。
+  preview: {
+    port: 5173,
+    host: "0.0.0.0",
+    proxy: {
+      "/api": {
+        target: "http://127.0.0.1:8000",
+        changeOrigin: true,
+        ws: true,
+      },
+    },
+  },
 });

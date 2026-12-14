@@ -3,6 +3,7 @@
 #
 # Usage:
 #   ./xbow.sh start [--prod] [--no-build] [--no-venv]   # dev mode by default
+#   ./xbow.sh start --prod --preview                     # serve built dist on :5173
 #   ./xbow.sh stop
 #   ./xbow.sh restart [--prod] [--no-build] [--no-venv]
 #   ./xbow.sh status
@@ -41,6 +42,7 @@ CMD="start"
 MODE="dev"            # dev | prod
 USE_VENV=true
 NO_BUILD=false
+PREVIEW=false
 LOGS_FOLLOW=false
 LOGS_TARGET="all"
 PYTHON=""
@@ -74,6 +76,9 @@ Commands:
 
 Options for start/restart:
   --prod         Production mode: build frontend, backend runs without --reload
+  --preview      With --prod: serve frontend/dist on :5173 via `vite preview`
+                 (same URL and /api proxy as dev, but bundled assets - use this
+                 instead of exposing the Vite dev server in production)
   --no-build     (with --prod) skip frontend build
   --no-venv      Do not use a Python virtualenv
 
@@ -92,6 +97,7 @@ esac
 while [ $# -gt 0 ]; do
   case "$1" in
     --prod)      MODE="prod"; shift;;
+    --preview)   MODE="prod"; PREVIEW=true; shift;;
     --no-venv)   USE_VENV=false; shift;;
     --no-build)  NO_BUILD=true; shift;;
     -f|--follow) LOGS_FOLLOW=true; shift;;
@@ -250,7 +256,8 @@ start_backend() {
   fi
 }
 
-start_frontend() {
+start_frontend() {  # <dev|preview>
+  local kind="${1:-dev}"
   local pid i
   if port_in_use "$FRONTEND_PORT"; then
     if pid_matches "$(cat "$FRONTEND_PID_FILE" 2>/dev/null || true)" "npm|vite|node"; then
@@ -261,9 +268,15 @@ start_frontend() {
     die "refusing to start frontend on an occupied port."
   fi
 
-  log "starting frontend (vite @ 0.0.0.0:$FRONTEND_PORT) in background ..."
-  cd "$FRONTEND_DIR"
-  nohup npm run dev -- --host 0.0.0.0 --port "$FRONTEND_PORT" >> "$FRONTEND_LOG" 2>&1 &
+  if [ "$kind" = "preview" ]; then
+    log "starting frontend (vite preview of dist @ 0.0.0.0:$FRONTEND_PORT) in background ..."
+    cd "$FRONTEND_DIR"
+    nohup npm run preview -- --host 0.0.0.0 --port "$FRONTEND_PORT" >> "$FRONTEND_LOG" 2>&1 &
+  else
+    log "starting frontend (vite dev @ 0.0.0.0:$FRONTEND_PORT) in background ..."
+    cd "$FRONTEND_DIR"
+    nohup npm run dev -- --host 0.0.0.0 --port "$FRONTEND_PORT" >> "$FRONTEND_LOG" 2>&1 &
+  fi
   echo $! > "$FRONTEND_PID_FILE"
   cd "$ROOT"
 
@@ -393,9 +406,15 @@ cmd_start() {
     ok "frontend built -> frontend/dist"
   fi
 
+  if [ "$PREVIEW" = true ] && [ ! -f "$FRONTEND_DIR/dist/index.html" ]; then
+    die "frontend/dist not found (built assets required for --preview). Run without --no-build first."
+  fi
+
   start_backend
   if [ "$MODE" = "dev" ]; then
-    start_frontend
+    start_frontend dev
+  elif [ "$PREVIEW" = true ]; then
+    start_frontend preview
   fi
 
   if [ "$MODE" = "dev" ]; then
@@ -411,7 +430,21 @@ cmd_start() {
 ------------------------------------------------------------
 EOF
   else
-    cat <<EOF
+    if [ "$PREVIEW" = true ]; then
+      cat <<EOF
+------------------------------------------------------------
+  Frontend :  http://0.0.0.0:$FRONTEND_PORT   (vite preview of frontend/dist)
+  Backend  :  http://0.0.0.0:$BACKEND_PORT
+  API docs :  http://0.0.0.0:$BACKEND_PORT/docs
+  Login    :  admin / admin123   (change it ASAP!)
+
+  logs     :  ./xbow.sh logs -f
+  status   :  ./xbow.sh status
+  stop     :  ./xbow.sh stop
+------------------------------------------------------------
+EOF
+    else
+      cat <<EOF
 ------------------------------------------------------------
   Backend  :  http://0.0.0.0:$BACKEND_PORT
   API docs :  http://0.0.0.0:$BACKEND_PORT/docs
@@ -422,9 +455,11 @@ EOF
   status   :  ./xbow.sh status
   stop     :  ./xbow.sh stop
   Tip: serve frontend/dist with nginx and proxy /api -> :$BACKEND_PORT,
-       set XBOW_CYBER_RANGE_CORS_ORIGINS in backend/.env accordingly.
+       or run './xbow.sh restart --prod --preview' to serve dist on :$FRONTEND_PORT.
+       Set XBOW_CYBER_RANGE_CORS_ORIGINS in backend/.env accordingly.
 ------------------------------------------------------------
 EOF
+    fi
   fi
 }
 

@@ -35,6 +35,7 @@ Thumbs.db
 *.sqlite
 *.sqlite3
 *.log
+*.log.old
 *.pid
 
 # ---- Build artifacts (xbow) ----

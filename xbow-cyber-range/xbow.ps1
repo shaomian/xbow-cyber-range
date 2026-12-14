@@ -27,6 +27,7 @@ $PythonExe = "python"
 $Mode      = "dev"
 $UseVenv   = $true
 $NoBuild   = $false
+$Preview   = $false
 
 # ---------- output helpers ----------
 function Write-Info    { param($m) Write-Host "[info] $m" }
@@ -50,6 +51,8 @@ Commands:
 
 Options for start/restart:
   --prod         Production mode: build frontend, backend runs without --reload
+  --preview      With --prod: serve frontend/dist on :5173 via `vite preview`
+                 (bundled assets; use this instead of exposing the Vite dev server)
   --no-build     (with --prod) skip frontend build
   --no-venv      Do not use a Python virtualenv
 
@@ -69,6 +72,7 @@ if ($Rest -and $Rest.Count -gt 1) { $opts = @($Rest | Select-Object -Skip 1) }
 foreach ($o in $opts) {
   switch ($o) {
     "--prod"     { $Mode = "prod" }
+    "--preview"  { $Mode = "prod"; $Preview = $true }
     "--no-venv"  { $UseVenv = $false }
     "--no-build" { $NoBuild = $true }
     "-f"         { }
@@ -251,6 +255,7 @@ function Start-Backend {
 }
 
 function Start-Frontend {
+  param([string]$Kind = "dev")
   $owner = Get-ListenPid $FrontendPort
   if ($owner -gt 0) {
     $procId = Get-PidFromFile $FrontendPidFile
@@ -261,12 +266,21 @@ function Start-Frontend {
     Write-Host (Invoke-Capture "tasklist" @("/FI","PID eq $owner"))
     Die "refusing to start frontend on an occupied port."
   }
-  Write-Info "starting frontend (vite @ 0.0.0.0:$FrontendPort) in background ..."
+  if ($Kind -eq "preview") {
+    Write-Info "starting frontend (vite preview of dist @ 0.0.0.0:$FrontendPort) in background ..."
+  } else {
+    Write-Info "starting frontend (vite dev @ 0.0.0.0:$FrontendPort) in background ..."
+  }
   Rotate-Log $FrontendLog
   Rotate-Log $FrontendErrLog
   $npm = (Get-Command npm.cmd -ErrorAction SilentlyContinue).Source
   if (-not $npm) { $npm = (Get-Command npm -ErrorAction Stop).Source }
-  $p = Start-Process -FilePath $npm -ArgumentList @("run","dev","--","--host","0.0.0.0","--port","$FrontendPort") `
+  if ($Kind -eq "preview") {
+    $npmArgs = @("run","preview","--","--host","0.0.0.0","--port","$FrontendPort")
+  } else {
+    $npmArgs = @("run","dev","--","--host","0.0.0.0","--port","$FrontendPort")
+  }
+  $p = Start-Process -FilePath $npm -ArgumentList $npmArgs `
       -WorkingDirectory $FrontendDir -WindowStyle Hidden `
       -RedirectStandardOutput $FrontendLog -RedirectStandardError $FrontendErrLog -PassThru
   Set-Content -Path $FrontendPidFile -Value $p.Id
@@ -378,9 +392,13 @@ function Invoke-Start {
     } finally { Pop-Location }
     Write-Okay "frontend built -> frontend\dist"
   }
+  if ($Preview -and -not (Test-Path (Join-Path $FrontendDir "dist\index.html"))) {
+    Die "frontend\dist not found (built assets required for --preview). Run without --no-build first."
+  }
 
   Start-Backend
-  if ($Mode -eq "dev") { Start-Frontend }
+  if ($Mode -eq "dev") { Start-Frontend "dev" }
+  elseif ($Preview) { Start-Frontend "preview" }
 
   if ($Mode -eq "dev") {
 Write-Host @"
@@ -388,6 +406,19 @@ Write-Host @"
   Frontend :  http://127.0.0.1:$FrontendPort
   API docs :  http://127.0.0.1:$BackendPort/docs
   Login    :  admin / admin123   (change it ASAP)
+
+  logs     :  .\xbow.bat logs -f
+  status   :  .\xbow.bat status
+  stop     :  .\xbow.bat stop
+------------------------------------------------------------
+"@
+  } elseif ($Preview) {
+Write-Host @"
+------------------------------------------------------------
+  Frontend :  http://0.0.0.0:$FrontendPort   (vite preview of frontend\dist)
+  Backend  :  http://0.0.0.0:$BackendPort
+  API docs :  http://0.0.0.0:$BackendPort/docs
+  Login    :  admin / admin123   (change it ASAP!)
 
   logs     :  .\xbow.bat logs -f
   status   :  .\xbow.bat status
@@ -405,7 +436,8 @@ Write-Host @"
   logs     :  .\xbow.bat logs backend -f
   status   :  .\xbow.bat status
   stop     :  .\xbow.bat stop
-  Tip: set XBOW_CYBER_RANGE_CORS_ORIGINS in backend\.env accordingly.
+  Tip: run '.\xbow.bat restart --prod --preview' to serve dist on :$FrontendPort,
+       or set XBOW_CYBER_RANGE_CORS_ORIGINS in backend\.env for another origin.
 ------------------------------------------------------------
 "@
   }

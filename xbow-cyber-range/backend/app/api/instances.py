@@ -64,13 +64,14 @@ def list_instances(
     status: Optional[Literal["active", "stopped", "removed", "all"]] = None,
     user: models.User = Depends(get_current_user),
     db: Session = Depends(get_db_dep),
-    rs=Depends(get_runtime_settings),
 ):
+    # 状态由 reaper（15s）与 sync_all_status 的节流刷新维持，这里不再逐条实时
+    # 查 docker：前端 5s 轮询下，逐实例 docker 查询会把老库/小机器直接拖垮。
     instance_service.sync_all_status(db)
     insts = instance_service.list_instances(
         db, user, only_active=only_active, include_removed=include_removed, status=status
     )
-    outs = [_to_out(i, rs) for i in insts]
+    outs = [_to_out(i) for i in insts]
     # _to_out 会用 docker 实时状态修正显示状态（如容器已被外部删除→removed），
     # 可能让 DB 仍是 exited/stopped 的实例显示为 removed，DB 过滤拦不住这类。
     # 基于显示状态再过滤一次，使筛选结果与用户实际所见一致。

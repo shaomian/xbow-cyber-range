@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     # ---- 注册：是否开放自助注册（管理员可在线关闭）----
     allow_registration: bool = True
 
+    # ---- 诊断：慢请求日志阈值（秒），超过则 backend 日志打印 SLOWREQ ----
+    slow_request_log_seconds: float = 2.0
+
     # ---- 终端 ----
     terminal_default_command: str = "/bin/sh"
     terminal_cols: int = 120

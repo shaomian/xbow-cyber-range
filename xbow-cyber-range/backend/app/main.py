@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -51,6 +52,29 @@ async def _mcp_trailing_slash_normalizer(request, call_next):
         scope["path"] = new_path
         scope["raw_path"] = new_path.encode("latin-1")
     return await call_next(request)
+
+
+@app.middleware("http")
+async def _slow_request_logger(request, call_next):
+    """记录慢请求（默认 >2s）到 backend 日志，用于区分"卡在应用内"还是"卡在网络/代理"。
+
+    前端反馈"转圈 1 分多钟"时，对照浏览器点击时间与本日志的时间戳/耗时：
+    - 日志里请求出现得晚（点击后几十秒才打印）= 请求根本没及时到达后端，
+      问题在 DNS/TLS/代理(nginx)/云网络，与后端代码无关；
+    - 日志里请求立即出现但耗时很长 = 后端处理慢，看该行 path 定位端点。
+    """
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:  # noqa: BLE001
+        dur = time.perf_counter() - start
+        if dur >= settings.slow_request_log_seconds:
+            logger.warning("SLOWREQ %s %s -> exception after %.2fs", request.method, request.url.path, dur)
+        raise
+    dur = time.perf_counter() - start
+    if dur >= settings.slow_request_log_seconds:
+        logger.warning("SLOWREQ %s %s -> %s in %.2fs", request.method, request.url.path, response.status_code, dur)
+    return response
 
 
 @app.on_event("startup")
@@ -139,7 +163,8 @@ def _reaper_pass() -> None:
 def _sync_all_status_once() -> None:
     db = SessionLocal()
     try:
-        instance_service.sync_all_status(db)
+        # 启动时强制同步一次（不受节流影响），把环境重启前残留的状态纠正掉
+        instance_service.sync_all_status(db, min_interval=0)
     finally:
         db.close()
 

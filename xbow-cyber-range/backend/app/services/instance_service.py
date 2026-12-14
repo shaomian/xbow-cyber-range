@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import os
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
@@ -466,7 +468,12 @@ def reap_expired(db: Session) -> List[int]:
     return stopped
 
 
-def sync_all_status(db: Session) -> None:
+_SYNC_MIN_INTERVAL = 10.0  # 秒
+_sync_lock = threading.Lock()
+_last_sync_monotonic = 0.0
+
+
+def sync_all_status(db: Session, min_interval: float = _SYNC_MIN_INTERVAL) -> None:
     """批量同步实例状态（用于列表刷新）。
 
     同步仍可能"活着"的实例：creating/running/paused/restarting/partial，
@@ -476,16 +483,33 @@ def sync_all_status(db: Session) -> None:
     stopped 终态就永远无法收敛——导致"已删除"筛选（按 DB 状态过滤）查不到
     它们、又无法直接清除。同步后 DB 与显示一致，僵尸记录自愈为 removed。
     仅 removed 是终态，不再查 docker。
+
+    性能护栏（勿回退）：前端仪表盘/实例页/靶场目录页都会 5s 级轮询调用本函数，
+    reaper 每 15s 也调用一次；函数内是逐实例的 docker 查询（历史 exited/stopped
+    记录也算），在实例积累较多的老库上开销很大。默认 min_interval 秒内只真正
+    同步一次，高频/并发请求直接跳过（状态最多滞后约 min_interval 秒，reaper
+    会持续在后台刷新）。启动等需要强一致的场景传 min_interval=0。
     """
-    insts = db.query(models.Instance).filter(
-        models.Instance.status.in_(["creating", "running", "paused", "restarting", "partial", "exited", "stopped"])
-    ).all()
-    for inst in insts:
-        try:
-            _apply_runtime_status(inst)
-        except Exception:  # noqa: BLE001
-            pass
-    db.commit()
+    global _last_sync_monotonic
+    if min_interval > 0 and time.monotonic() - _last_sync_monotonic < min_interval:
+        return
+    if not _sync_lock.acquire(blocking=False):
+        return  # 已有请求/线程正在同步，本轮直接复用最近结果
+    try:
+        if min_interval > 0 and time.monotonic() - _last_sync_monotonic < min_interval:
+            return
+        insts = db.query(models.Instance).filter(
+            models.Instance.status.in_(["creating", "running", "paused", "restarting", "partial", "exited", "stopped"])
+        ).all()
+        for inst in insts:
+            try:
+                _apply_runtime_status(inst)
+            except Exception:  # noqa: BLE001
+                pass
+        db.commit()
+        _last_sync_monotonic = time.monotonic()
+    finally:
+        _sync_lock.release()
 
 
 def commit_snapshot(db: Session, inst: models.Instance, image_tag: str, note: str) -> models.Snapshot:
